@@ -47,6 +47,7 @@ Research evidence used (primary sources): AWS S3 multipart limits ([docs.aws.ama
 **Recommendation:** **Option A (BullMQ + Redis)** — it is the only option that gives retries, exponential backoff and stalled-job recovery out of the box with an official Nest integration, and it yields a visible queue service in Compose as the architecture diagram and the grading criteria expect. Its main cost (no shared transaction with PostgreSQL) is handled in TD-03. Exact `bullmq`/`@nestjs/bullmq` versions must be pinned in `library-refs.md` during `plan-resolve`.
 
 **Decision:** A (BullMQ + Redis)
+**Libraries:** bullmq, @nestjs/bullmq
 
 ---
 
@@ -83,6 +84,7 @@ Research evidence used (primary sources): AWS S3 multipart limits ([docs.aws.ama
 **Recommendation:** **Option A** — the only option that is both viable above 5 GiB and keeps the API out of the data path, using the S3 API that every S3-compatible server implements. Parameters to fix in the plan: part size (suggested 64 MiB), presigned URL TTL, max size 10 GiB verified with `HeadObject` before moving to processing.
 
 **Decision:** A (Presigned S3 multipart upload; max size 10 GiB = 10 × 1024³ bytes)
+**Libraries:** @aws-sdk/client-s3, @aws-sdk/s3-request-presigner
 
 ---
 
@@ -114,6 +116,7 @@ Research evidence used (primary sources): AWS S3 multipart limits ([docs.aws.ama
 **Recommendation:** **Option A** — the explicit completion call is already required by multipart upload (TD-02), so it is the natural trigger; idempotent `jobId` plus a reconciliation sweep covers the dual-write gap without introducing an outbox. The failure semantics (what the sweep re-enqueues and after how long) belong to TD-08.
 
 **Decision:** A (Client-driven completion + idempotent enqueue + reconciliation)
+**Libraries:** bullmq
 
 ---
 
@@ -207,6 +210,11 @@ Research evidence used (primary sources): AWS S3 multipart limits ([docs.aws.ama
 **Recommendation:** **Option A** — keeps bytes off the API while preserving a stable, controllable endpoint; use a TTL long enough for playback and verify Range-after-redirect with a real storage in integration/e2e tests. Whether the endpoint is anonymous in Phase 03 is an open question (see Notes).
 
 **Decision:** A (API endpoint → 302 to presigned GET; anonymous access in Phase 03, permissioning deferred to Phase 04)
+**Libraries:** @aws-sdk/s3-request-presigner
+
+**Revisions:**
+
+- 2026-12-06 — Fixes the open question left in the Recommendation: `GET /videos/:publicId/stream` and `/download` are **anonymous** in Phase 03; access permissioning/visibility is defined in Phase 04. _Rationale:_ user decision during plan-resolve; the Recommendation prose ("an open question") is superseded by this revision.
 
 ---
 
@@ -264,6 +272,11 @@ Research evidence used (primary sources): AWS S3 multipart limits ([docs.aws.ama
 
 **Decision:** A (Single status enum + failure_reason)
 
+**Revisions:**
+
+- 2026-12-06 — Resolves AMB-1: upload init accepts only the MIME allowlist `video/mp4`, `video/quicktime`, `video/webm`, `video/x-matroska` (otherwise 422); a file that passes the allowlist but fails `ffprobe` (not decodable, no video stream) moves the video to `error` with a `failure_reason`, without retries beyond the queue's transient-failure policy. _Rationale:_ makes the supported formats and the error path explicit and testable.
+- 2026-12-06 — Resolves AMB-2: `title` is a required client-supplied field on the upload-init request (draft pre-registration). In Phase 03, `draft` is the processing-lifecycle state only (record created, bytes not yet processed); publication/visibility semantics belong to Phase 04 and may be added as a separate field. _Rationale:_ avoids pre-empting Phase 04 and gives the draft record a meaningful minimal metadata.
+
 ---
 
 ## TD-09: S3-Compatible Server for the Compose Stack
@@ -294,6 +307,11 @@ Research evidence used (primary sources): AWS S3 multipart limits ([docs.aws.ama
 
 **Decision:** B (SeaweedFS, conditional on smoke test; fallback C RustFS)
 
+**Revisions:**
+
+- 2026-12-06 — Smoke test passed, so SeaweedFS is confirmed and RustFS fallback is not needed. Image pinned to `chrislusf/seaweedfs:4.56` (digest `sha256:01e431db4f26c46be5c9a038e52931e7a067066b4d1fa3cbf08f720481f8466d`), run as `weed server -dir=/data -s3 -s3.config=<identities.json>`. Verified against it with AWS SDK v3 (`@aws-sdk/client-s3@3.1185.0`, path-style): presigned `UploadPart` PUTs (2×64 MiB + 5 MiB tail) return a quoted `ETag`; `CompleteMultipartUpload` and `HeadObject` report the exact size; presigned GET with `Range` returns 206 with `Content-Range` (also across part boundaries and open-ended); `ResponseContentDisposition` is honored; `ListMultipartUploads`/`AbortMultipartUpload` work; `PutBucketCors` is accepted and preflight/GET responses expose `ETag`, `Content-Range`, `Accept-Ranges`; a URL signed for one host returns 403 on another host (confirms TD-10's internal vs public endpoint). _Rationale:_ closes the condition of the Decision. The user accepted the MinIO → SeaweedFS substitution.
+- 2026-12-06 — Implementation constraint found by the spike: AWS SDK v3 client must be created with `requestChecksumCalculation: 'WHEN_REQUIRED'` (and `responseChecksumValidation: 'WHEN_REQUIRED'`); otherwise presigned `UploadPart` URLs embed `x-amz-checksum-crc32` of an empty body and the storage rejects the upload with `BadDigest` (HTTP 400).
+
 ---
 
 ## TD-10: Bucket/Key Layout and Presigning Endpoint Configuration
@@ -322,6 +340,45 @@ Research evidence used (primary sources): AWS S3 multipart limits ([docs.aws.ama
 **Recommendation:** **Option A** — one bucket with per-video prefixes, keyed by the immutable internal id, plus separate internal and public endpoint settings. The exact env variable names belong to the canonical env key set resolved in `plan-build` (Joi schema + `compose.yaml` + `.env.example` must agree).
 
 **Decision:** A (One bucket, per-video prefix, internal + public endpoints)
+**Libraries:** @aws-sdk/client-s3, @aws-sdk/s3-request-presigner
+
+---
+
+## TD-11: Scheduler for Recurring Maintenance Jobs (Reconciliation Sweep and Abandoned-Draft Cleanup)
+
+**Scope:** Backend
+
+**Capability:** Transversal — covers: Pré-cadastro automático do vídeo como rascunho ao iniciar o upload; Processamento automático do vídeo após upload (extração de duração e metadados)
+
+**Context:** TD-03 needs a periodic reconciliation that re-enqueues videos stuck in `processing` without a job, and TD-08 needs a cleanup that aborts the multipart upload and deletes drafts abandoned for longer than a configurable age. Both are recurring work with no request that triggers them, and the validation report (MD-1) found no decision on how they are scheduled or which process owns them. With the API and the worker as separate containers (TD-04), running the same schedule in more than one replica must not duplicate the work.
+
+**Options:**
+
+### Option A: BullMQ job scheduler on a maintenance queue, owned by the worker
+- The worker upserts named job schedulers (`queue.upsertJobScheduler(id, { pattern }, template)`) at startup; the produced jobs are consumed by the worker like any other job, with the same `attempts`/backoff settings. `upsert` is idempotent, so restarts and replicas do not create duplicate schedules.
+- **Pros:** no new dependency (BullMQ is already chosen in TD-01); one schedule per scheduler id regardless of replica count; retries and failure visibility come with the queue.
+- **Cons:** schedule definition lives in Redis, so it must be re-upserted at every worker boot (cheap, but it must be written and tested); maintenance logic becomes queue job handlers.
+
+### Option B: `@nestjs/schedule` (`@Cron`) inside the worker process
+- Declarative cron methods in a worker module (`ScheduleModule.forRoot()` imported once).
+- **Pros:** simplest code; official NestJS package.
+- **Cons:** new dependency; every worker replica runs its own cron, so work is duplicated unless a lock is added; no retry/backoff or job history by default.
+
+### Option C: External scheduler calling an internal API endpoint
+- A cron container (or host cron) calls a protected endpoint on the API.
+- **Pros:** schedule is independent of the app processes.
+- **Cons:** an extra component and an extra authenticated endpoint that is not part of the product API; harder to test in Compose.
+
+**Recommendation:** **Option A** — it reuses the queue chosen in TD-01 and gives idempotent, replica-safe schedules plus retries without a new dependency; the sweep and cleanup then run in the worker, which already has the database, storage and queue clients. The interval and the abandoned-draft age are parameters to fix in `plan-build`.
+
+**Decision:** A (BullMQ job scheduler on a maintenance queue, owned by the worker)
+**Libraries:** bullmq
+
+---
+
+## Libraries Note
+
+Library versions were checked on 2026-12-06 against the npm registry: `bullmq@6.7.13`, `@nestjs/bullmq@12.0.2` (peers: `@nestjs/core`/`common` `^10 || ^11 || ^12`, `bullmq ^3..^6`), `@aws-sdk/client-s3@3.1185.0`, `@aws-sdk/s3-request-presigner@3.1185.0`. FFmpeg/ffprobe are OS binaries installed in the worker image (not npm; `fluent-ffmpeg` is not used, TD-05). Documentation lookup for each library happens in plan-resolve (`library-refs.md`).
 
 ---
 
@@ -339,6 +396,7 @@ Research evidence used (primary sources): AWS S3 multipart limits ([docs.aws.ama
 | TD-08 | Backend | Video Status Lifecycle and Failure Handling | A (Single status enum + failure_reason) | **A** |
 | TD-09 | Repo-wide | S3-Compatible Server for the Compose Stack | B (SeaweedFS, conditional on smoke test) | **B** |
 | TD-10 | Backend | Bucket/Key Layout and Presigning Endpoint | A (One bucket, per-video prefix, internal + public endpoints) | **A** |
+| TD-11 | Backend | Scheduler for Recurring Maintenance Jobs | A (BullMQ job scheduler owned by the worker) | **A** |
 
 ---
 
