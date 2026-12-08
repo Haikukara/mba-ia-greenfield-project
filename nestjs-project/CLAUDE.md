@@ -32,8 +32,12 @@ docker compose exec nestjs-api npm run start:dev
 ```
 
 Services:
-- `nestjs-api` — NestJS API, port `3000`
+- `nestjs-api` — NestJS API, port `3000` (image has `ffmpeg`, used by the media tests)
 - `db` — PostgreSQL 17, port `5432`, database `streamtube`, user/password `streamtube`
+- `redis` — Redis 7, BullMQ queues (no host port; containers use `REDIS_HOST=redis`)
+- `storage` — SeaweedFS S3, port `8333`, bucket `videos` (dev credentials in `.env`; `docker/storage/s3.json`)
+- `video-worker` — FFmpeg worker (`Dockerfile.worker`, `node dist/worker/main.js`); consumes video processing and maintenance jobs
+- `mailpit` — SMTP sink, UI on port `8025`
 
 All verification and teardown commands run on the **host machine**:
 
@@ -51,6 +55,19 @@ docker compose logs db
 # Tear down the entire environment
 docker compose down
 ```
+
+## Video Worker and Storage
+
+```bash
+docker compose up -d --build video-worker   # build and start the worker
+docker compose logs -f video-worker         # follow its logs ("Video worker started")
+docker compose stop video-worker            # graceful stop (exit code 0)
+npm run start:worker:dev                    # worker in watch mode (inside nestjs-api)
+```
+
+- **Keep `video-worker` stopped while running the API e2e suites.** Jobs enqueued by those suites would be consumed by the container and race with their assertions. `test/videos-pipeline.e2e-spec.ts` starts its own in-process worker.
+- **S3 client:** the AWS SDK v3 clients must be created with `forcePathStyle: true`, `requestChecksumCalculation: 'WHEN_REQUIRED'` and `responseChecksumValidation: 'WHEN_REQUIRED'`; otherwise presigned `UploadPart` requests fail with `BadDigest`. Presigned URLs are bound to their host, so there are two clients: internal (`STORAGE_ENDPOINT=http://storage:8333`) and public (`STORAGE_PUBLIC_ENDPOINT`, what browsers reach). Tests running in the container cannot reach `localhost:8333` and set `STORAGE_PUBLIC_ENDPOINT = STORAGE_ENDPOINT` before compiling the module.
+- **Environment variables** (required, no default: `STORAGE_ENDPOINT`, `STORAGE_PUBLIC_ENDPOINT`, `STORAGE_BUCKET`, `STORAGE_ACCESS_KEY`, `STORAGE_SECRET_KEY`; every other one has a default in `src/config/env.validation.ts` and `src/config/{queue,storage,videos}.config.ts`): `REDIS_HOST`, `REDIS_PORT`, `STORAGE_ENDPOINT`, `STORAGE_PUBLIC_ENDPOINT`, `STORAGE_REGION`, `STORAGE_BUCKET`, `STORAGE_ACCESS_KEY`, `STORAGE_SECRET_KEY`, `STORAGE_CORS_ORIGINS`, `VIDEO_MAX_SIZE_BYTES` (10 GiB), `VIDEO_PART_SIZE_BYTES` (64 MiB; 5 MiB–5 GiB), `UPLOAD_URL_TTL_SECONDS`, `STREAM_URL_TTL_SECONDS`, `VIDEO_PROCESSING_ATTEMPTS`, `VIDEO_PROCESSING_BACKOFF_MS`, `VIDEO_STUCK_AFTER_MINUTES`, `VIDEO_MAX_REPROCESS`, `VIDEO_DRAFT_ABANDON_AFTER_HOURS`, `MAINTENANCE_INTERVAL_MS`, `THUMBNAIL_MAX_SECOND`.
 
 ## Commands
 
@@ -123,6 +140,9 @@ These settings are required in `package.json` (jest config) and `test/jest-e2e.j
 - `testRegex: '.*\\.(spec|integration-spec)\\.ts$'` — covers both unit (`*.spec.ts`) and integration (`*.integration-spec.ts`) suffixes.
 
 Do not add new test-file suffixes; if a new test type is needed, update the regex deliberately.
+
+- `@nestjs/bullmq` and `@nestjs/bull-shared` ship ESM only. Both Jest configs therefore carry a `.js` `ts-jest` transform (`allowJs`, `commonjs`, `node10`) and `transformIgnorePatterns: ["/node_modules/(?!(@nestjs/bullmq|@nestjs/bull-shared)/)"]`. Keep them when editing the configs; Nest/tsc at runtime is unaffected.
+- `test/jest-e2e.json` sets `testTimeout: 30000` because booting `AppModule` (Postgres, Redis, storage clients) exceeds Jest's 5 s hook default.
 
 ## Environment File Conventions
 

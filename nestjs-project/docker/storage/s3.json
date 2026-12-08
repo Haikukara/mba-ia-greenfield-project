@@ -1,0 +1,11 @@
+{
+  "identities": [
+    {
+      "name": "streamtube",
+      "credentials": [
+        { "accessKey": "streamtubeaccess", "secretKey": "streamtubesecret" }
+      ],
+      "actions": ["Admin", "Read", "List", "Tagging", "Write"]
+    }
+  ]
+}

@@ -2,9 +2,17 @@
   "moduleFileExtensions": ["js", "json", "ts"],
   "rootDir": ".",
   "testEnvironment": "node",
+  "testTimeout": 30000,
   "testRegex": ".e2e-spec.ts$",
   "transform": {
-    "^.+\\.(t|j)s$": "ts-jest"
+    "^.+\\.ts$": "ts-jest",
+    "^.+\\.js$": [
+      "ts-jest",
+      { "tsconfig": { "allowJs": true, "module": "commonjs", "moduleResolution": "node10" } }
+    ]
   },
+  "transformIgnorePatterns": [
+    "/node_modules/(?!(@nestjs/bullmq|@nestjs/bull-shared)/)"
+  ],
   "setupFiles": ["dotenv/config"]
 }

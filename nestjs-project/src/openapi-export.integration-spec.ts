@@ -128,4 +128,42 @@ describe('exportSpec (integration)', () => {
       }
     }
   });
+
+  it('documents the six video routes', () => {
+    const paths = document.paths as Record<
+      string,
+      Record<string, Record<string, unknown>>
+    >;
+    const expected: [string, string][] = [
+      ['/videos', 'post'],
+      ['/videos/{publicId}', 'get'],
+      ['/videos/{publicId}/upload-completions', 'post'],
+      ['/videos/{publicId}/stream', 'get'],
+      ['/videos/{publicId}/download', 'get'],
+      ['/videos/{publicId}/thumbnail', 'get'],
+    ];
+    for (const [path, method] of expected) {
+      expect(paths[path]?.[method]).toBeDefined();
+    }
+  });
+
+  it('keeps the anonymous video routes public and the owner routes protected', () => {
+    const paths = document.paths as Record<
+      string,
+      Record<string, Record<string, unknown>>
+    >;
+    for (const path of ['stream', 'download', 'thumbnail']) {
+      expect(paths[`/videos/{publicId}/${path}`].get.security).toBeUndefined();
+    }
+    for (const [path, method] of [
+      ['/videos', 'post'],
+      ['/videos/{publicId}', 'get'],
+      ['/videos/{publicId}/upload-completions', 'post'],
+    ]) {
+      const security = paths[path][method].security as Array<
+        Record<string, unknown>
+      >;
+      expect(security.some((req) => 'access-token' in req)).toBe(true);
+    }
+  });
 });

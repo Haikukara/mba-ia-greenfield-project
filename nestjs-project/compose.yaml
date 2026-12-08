@@ -12,6 +12,41 @@ services:
         condition: service_healthy
       mailpit:
         condition: service_started
+      redis:
+        condition: service_healthy
+      storage:
+        condition: service_started
+
+  video-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    env_file: .env
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      storage:
+        condition: service_started
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  storage:
+    image: chrislusf/seaweedfs:4.56
+    command: server -dir=/data -s3 -s3.config=/etc/seaweedfs/s3.json -volume.max=20
+    ports:
+      - "8333:8333"
+    volumes:
+      - ./docker/storage/s3.json:/etc/seaweedfs/s3.json:ro
+      - storage-data:/data
 
   db:
     image: postgres:17
@@ -33,4 +68,5 @@ services:
       - "1025:1025"
       - "8025:8025"
 
-
+volumes:
+  storage-data:

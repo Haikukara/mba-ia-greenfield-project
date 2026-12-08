@@ -20,11 +20,22 @@ See `docs/diagrams/software-arch.mermaid` for the full diagram. Key containers:
 
 - **Frontend** (Next.js) → calls API via REST, streams from Object Storage
 - **API** (Nest.js) → business rules, auth, reads/writes DB, uploads to storage, publishes jobs to queue, sends emails
-- **Video Worker** (FFmpeg) → consumes jobs from queue, processes videos, updates DB and storage
+- **Video Worker** (second entrypoint of the same Nest project, with FFmpeg/ffprobe) → consumes jobs from the queue, probes the video, generates the thumbnail, updates DB and storage
 - **Database** (PostgreSQL) → users, channels, videos, comments, likes
-- **Object Storage** (S3/MinIO) → video files and thumbnails
-- **Message Queue** (TBD) → video processing job queue
+- **Object Storage** (S3-compatible, SeaweedFS in Compose) → video files and thumbnails; clients upload and stream directly to it through presigned URLs
+- **Message Queue** (BullMQ on Redis) → video processing and maintenance jobs
 - **Email Service** (SMTP) → account confirmation and password recovery
+
+## Videos
+
+Phase 03 (backend only). Code in `nestjs-project/src/{videos,storage,queue,worker}`; decisions in `docs/decisions/technical-decisions-phase-03-videos.md`.
+
+- **Upload (up to 10 GiB, never through the API):** `POST /videos` pre-registers the video as `draft` and opens an S3 multipart upload; the response carries one presigned PUT URL per part (part size `VIDEO_PART_SIZE_BYTES`, default 64 MiB). The client PUTs each part straight to the storage, keeps every `ETag` and calls `POST /videos/:publicId/upload-completions` (202). The API completes the multipart, checks the stored size with `HeadObject` and enqueues the job.
+- **Status lifecycle:** `draft → processing → ready | error`, with `failureReason` (`INVALID_MEDIA`, `PROCESSING_FAILED`, `PROCESSING_TIMEOUT`). The worker runs `ffprobe` (duration, dimensions, codecs, bitrate, format) and extracts a JPEG thumbnail from a presigned URL, without downloading the file.
+- **Public URL id:** each video has an 11-character `publicId` (`crypto.randomBytes`, base64url) used in every route; the internal `id` stays a UUID.
+- **Endpoints:** `GET /videos/:publicId` (owner only; non-owner gets 404). `GET /videos/:publicId/stream`, `/download` and `/thumbnail` are anonymous in Phase 03 (permissioning comes in Phase 04) and answer `302` to a short-lived presigned storage URL with `Cache-Control: no-store`; the storage serves `Range` (206). They return 409 `VIDEO_NOT_READY` unless the video is `ready`.
+- **Worker:** Compose service `video-worker` (`Dockerfile.worker`, entrypoint `dist/worker/main.js`) consumes the `video-processing` queue (job id = video id, exponential retries) and registers two recurring maintenance jobs on `video-maintenance`: re-enqueue or time out videos stuck in `processing`, and delete abandoned drafts with their multipart upload.
+- **Infra services (Compose):** `redis` (queue) and `storage` (SeaweedFS S3 on port 8333, bucket `videos`). Always address them by service name from containers.
 
 ## Docker Networking
 

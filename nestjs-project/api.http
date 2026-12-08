@@ -14,6 +14,12 @@
 @confirmationToken = <token do e-mail de confirmacao>
 @resetToken = <token do e-mail de reset>
 
+# Vídeos — preencher manualmente após criar o rascunho (passo 10)
+@publicId = <publicId retornado em POST /videos>
+@uploadId = <upload.uploadId retornado em POST /videos>
+@part1Url = <upload.parts[0].url retornado em POST /videos>
+@part1Etag = <header ETag da resposta do PUT da parte 1>
+
 
 ###
 # ─────────────────────────────────────────────
@@ -118,3 +124,61 @@ Content-Type: {{contentType}}
   "token": "{{resetToken}}",
   "new_password": "new-password123"
 }
+
+
+###
+# ─────────────────────────────────────────────
+# VÍDEOS (requer login: o passo 2 define @accessToken)
+# ─────────────────────────────────────────────
+
+### 10. Criar rascunho e abrir o upload multipart
+# Retorna publicId e uma URL pré-assinada por parte (partSizeBytes por parte).
+# Para testar rápido, use um arquivo pequeno: sizeBytes = tamanho real do arquivo.
+# @name createVideo
+POST {{baseUrl}}/videos
+Authorization: Bearer {{accessToken}}
+Content-Type: {{contentType}}
+
+{
+  "title": "Meu primeiro vídeo",
+  "filename": "video.mp4",
+  "contentType": "video/mp4",
+  "sizeBytes": 1048576
+}
+
+
+### 11. Enviar a parte 1 DIRETO ao storage (não passa pela API)
+# Cole a URL de upload.parts[0].url em @part1Url. A resposta traz o header ETag.
+# Com mais de uma parte, repita com a URL de cada parte, em ordem.
+PUT {{part1Url}}
+Content-Type: video/mp4
+
+< ./video.mp4
+
+
+### 12. Concluir o upload — move o vídeo para processing e enfileira o job
+POST {{baseUrl}}/videos/{{publicId}}/upload-completions
+Authorization: Bearer {{accessToken}}
+Content-Type: {{contentType}}
+
+{
+  "parts": [{ "partNumber": 1, "etag": "{{part1Etag}}" }]
+}
+
+
+### 13. Consultar o vídeo (dono) — status, failureReason e metadados
+# Repita até status = ready (ou error, com failureReason).
+GET {{baseUrl}}/videos/{{publicId}}
+Authorization: Bearer {{accessToken}}
+
+
+### 14. Stream — 302 para a URL pré-assinada (anônimo; storage atende Range → 206)
+GET {{baseUrl}}/videos/{{publicId}}/stream
+
+
+### 15. Download — 302 para a URL pré-assinada com Content-Disposition: attachment (anônimo)
+GET {{baseUrl}}/videos/{{publicId}}/download
+
+
+### 16. Thumbnail — 302 para a imagem JPEG (anônimo)
+GET {{baseUrl}}/videos/{{publicId}}/thumbnail
